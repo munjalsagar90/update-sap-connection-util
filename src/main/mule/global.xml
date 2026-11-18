@@ -1,0 +1,73 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:http="http://www.mulesoft.org/schema/mule/http"
+      xmlns:mcp="http://www.mulesoft.org/schema/mule/mcp"
+      xmlns:tls="http://www.mulesoft.org/schema/mule/tls"
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="
+        http://www.mulesoft.org/schema/mule/core  http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+        http://www.mulesoft.org/schema/mule/http  http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd
+        http://www.mulesoft.org/schema/mule/mcp   http://www.mulesoft.org/schema/mule/mcp/current/mule-mcp.xsd
+        http://www.mulesoft.org/schema/mule/tls   http://www.mulesoft.org/schema/mule/tls/current/mule-tls.xsd">
+
+    <!-- ================================================================
+         Configuration Properties
+         Loads all application settings from config.properties.
+         GitHub PAT and API host/port are configured there.
+    ================================================================ -->
+    <configuration-properties
+        file="config.properties"
+        doc:name="Configuration properties"
+        doc:description="Loads all application settings from config.properties"/>
+
+    <!-- ================================================================
+         HTTP Listener Config for MCP Streamable HTTP Transport.
+         The MCP server-config references this via listenerConfig.
+         NOTE: Port 8082 avoids conflict with github-repo-setup (8081).
+    ================================================================ -->
+    <http:listener-config
+        name="MCP_HTTP_Listener_Config"
+        doc:name="MCP HTTP Listener Config"
+        doc:description="HTTP listener used by the MCP Streamable HTTP transport on port 8082">
+        <http:listener-connection host="${http.host}" port="${http.port}"/>
+    </http:listener-config>
+
+    <!-- ================================================================
+         MCP Server Config (Streamable HTTP Transport).
+         Exposes the SAP connection upgrade functionality as an MCP Tool.
+         Stateless so that Session-not-found errors do not occur on restart.
+    ================================================================ -->
+    <mcp:server-config
+        name="MCP_Listener_Config"
+        serverName="${mcp.serverName}"
+        serverVersion="${mcp.serverVersion}"
+        doc:name="MCP Listener Config"
+        doc:description="MCP server configuration using Streamable HTTP transport (stateless). Exposes SAP connection upgrade as an AI-callable MCP tool.">
+        <mcp:streamable-http-server-connection listenerConfig="MCP_HTTP_Listener_Config" mcpEndpointPath="/mcp1"/>
+    </mcp:server-config>
+
+    <!-- ================================================================
+         GitHub API HTTP Request Config.
+         HTTPS + Basic Auth using PAT token.
+         github.username = munjalsagar90
+         github.token    = Personal Access Token with 'repo' scope
+         Generate at: https://github.com/settings/tokens
+    ================================================================ -->
+    <http:request-config
+        name="GitHub_API_Config"
+        doc:name="GitHub API Config"
+        doc:description="HTTPS request configuration for api.github.com using PAT token authentication. Searches repos under munjalsagar90.">
+        <http:request-connection host="${github.api.host}" port="${github.api.port}" protocol="HTTPS">
+            <tls:context>
+                <tls:trust-store insecure="true"/>
+            </tls:context>
+            <http:authentication>
+                <http:basic-authentication
+                    username="${github.username}"
+                    password="${github.token}"/>
+            </http:authentication>
+        </http:request-connection>
+    </http:request-config>
+
+</mule>

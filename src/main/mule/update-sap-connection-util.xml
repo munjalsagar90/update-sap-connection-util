@@ -1,0 +1,481 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:http="http://www.mulesoft.org/schema/mule/http"
+      xmlns:mcp="http://www.mulesoft.org/schema/mule/mcp"
+      xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core"
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="
+        http://www.mulesoft.org/schema/mule/core    http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+        http://www.mulesoft.org/schema/mule/http    http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd
+        http://www.mulesoft.org/schema/mule/mcp     http://www.mulesoft.org/schema/mule/mcp/current/mule-mcp.xsd
+        http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd">
+
+    <flow name="update-sap-connection-flow" doc:name="Update SAP Connection Flow">
+        <mcp:tool-listener config-ref="MCP_Listener_Config" name="update-sap-connection" doc:name="MCP Tool Listener">
+            <mcp:description>Updates the SAP connection configuration in a GitHub repository. Searches https://github.com/munjalsagar90 for the repository, creates feature/update-sap-connection branch, scans ALL XML files in src/main/mule/ and upgrades every file containing sap:simple-connection-provider-connection to Message Server format with Extended Properties (jco.client.mshost, jco.client.msserv, jco.client.group) and sap:message-server element. When a file contains a SINGLE SAP connection it uses the standard property placeholders (e.g. zuul::sap.user, zuul::sap.host). When a file contains MULTIPLE SAP connections each one is upgraded with INDEXED property placeholders (e.g. zuul::sap1.user, zuul::sap1.host for the first; zuul::sap2.user, zuul::sap2.host for the second) so each connection config remains independently configurable. After the SAP upgrade, bumps the patch version in pom.xml (e.g. 1.0.0 becomes 1.0.1). Then creates a pull request from feature branch into develop and adds approverName as a reviewer. ALWAYS ask the user for the repository name and approver GitHub username before invoking. If repo not found returns: Given repo not available, give the correct name.</mcp:description>
+            <mcp:parameters-schema><![CDATA[{"type":"object","properties":{"repoName":{"type":"string","description":"GitHub repository name under munjalsagar90. REQUIRED."},"approverName":{"type":"string","description":"GitHub username to add as reviewer. REQUIRED."}},"required":["repoName","approverName"]}]]></mcp:parameters-schema>
+            <mcp:responses>
+                <mcp:text-tool-response-content text="#[write(payload, 'application/json')]" doc:name="JSON Result"/>
+            </mcp:responses>
+        </mcp:tool-listener>
+
+        <logger level="INFO" message="#['[update-sap-connection] repoName=' ++ ((payload.repoName default '') as String) ++ ' approverName=' ++ ((payload.approverName default '') as String)]" doc:name="Log Invocation"/>
+
+        <ee:transform doc:name="Extract params">
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+output application/java
+---
+{repoName: trim((payload.repoName default "") as String), approverName: trim((payload.approverName default "") as String)}]]></ee:set-payload>
+            </ee:message>
+        </ee:transform>
+
+        <choice doc:name="Params present?">
+            <when expression="#[isEmpty(payload.repoName) or isEmpty(payload.approverName)]" doc:name="Missing params">
+                <ee:transform doc:name="Err: missing params">
+                    <ee:message>
+                        <ee:set-payload><![CDATA[%dw 2.0 output application/json
+---
+{success: false, error: "repoName and approverName are required", hint: "Example: {\"repoName\":\"auth-upgrade\",\"approverName\":\"johndoe\"}"}]]></ee:set-payload>
+                    </ee:message>
+                </ee:transform>
+            </when>
+            <otherwise doc:name="Run upgrade">
+                <set-variable variableName="repoName"     value="#[payload.repoName]"     doc:name="Store repoName"/>
+                <set-variable variableName="approverName" value="#[payload.approverName]" doc:name="Store approverName"/>
+                <try doc:name="GitHub SAP Upgrade Workflow">
+                    <http:request method="GET" config-ref="GitHub_API_Config" path="#['/repos/' ++ p('github.username') ++ '/' ++ vars.repoName]" doc:name="GET Repo Metadata">
+                        <http:headers><![CDATA[#[output application/java --- {"Accept":"application/vnd.github.v3+json","User-Agent":"MuleSoft-MCP-SAP-Upgrade/1.0"}]]]></http:headers>
+                        <http:response-validator><http:success-status-code-validator values="200"/></http:response-validator>
+                    </http:request>
+                    <ee:transform doc:name="Extract Repo Variables">
+                        <ee:message><ee:set-payload><![CDATA[%dw 2.0 input payload application/json output application/java --- payload]]></ee:set-payload></ee:message>
+                        <ee:variables>
+                            <ee:set-variable variableName="repoOwner"><![CDATA[%dw 2.0 input payload application/json output application/java --- payload.owner.login as String default p('github.username')]]></ee:set-variable>
+                            <ee:set-variable variableName="repoNameClean"><![CDATA[%dw 2.0 input payload application/json output application/java --- payload.name as String default vars.repoName]]></ee:set-variable>
+                            <ee:set-variable variableName="defaultBranch"><![CDATA[%dw 2.0 input payload application/json output application/java --- payload.default_branch as String default "main"]]></ee:set-variable>
+                            <ee:set-variable variableName="repoHtmlUrl"><![CDATA[%dw 2.0 input payload application/json output application/java --- payload.html_url as String default ""]]></ee:set-variable>
+                        </ee:variables>
+                    </ee:transform>
+                    <logger level="INFO" message="#['[update-sap-connection] Repo: ' ++ vars.repoOwner ++ '/' ++ vars.repoNameClean]" doc:name="Log: repo found"/>
+                    <http:request method="GET" config-ref="GitHub_API_Config" path="#['/repos/' ++ vars.repoOwner ++ '/' ++ vars.repoNameClean ++ '/git/refs/heads/' ++ vars.defaultBranch]" doc:name="Get Default Branch SHA">
+                        <http:headers><![CDATA[#[output application/java --- {"Accept":"application/vnd.github.v3+json","User-Agent":"MuleSoft-MCP-SAP-Upgrade/1.0"}]]]></http:headers>
+                        <http:response-validator><http:success-status-code-validator values="200"/></http:response-validator>
+                    </http:request>
+                    <ee:transform doc:name="Extract Base SHA">
+                        <ee:message><ee:set-payload><![CDATA[%dw 2.0 input payload application/json output application/java --- payload]]></ee:set-payload></ee:message>
+                        <ee:variables>
+                            <ee:set-variable variableName="baseSha"><![CDATA[%dw 2.0 input payload application/json output application/java --- payload.object.sha as String default ""]]></ee:set-variable>
+                        </ee:variables>
+                    </ee:transform>
+                    <http:request method="GET" config-ref="GitHub_API_Config" path="#['/repos/' ++ vars.repoOwner ++ '/' ++ vars.repoNameClean ++ '/git/refs/heads/' ++ p('feature.branch.name')]" doc:name="Check Feature Branch">
+                        <http:headers><![CDATA[#[output application/java --- {"Accept":"application/vnd.github.v3+json","User-Agent":"MuleSoft-MCP-SAP-Upgrade/1.0"}]]]></http:headers>
+                        <http:response-validator><http:success-status-code-validator values="200,404"/></http:response-validator>
+                    </http:request>
+                    <choice doc:name="Feature branch exists?">
+                        <when expression="#[attributes.statusCode == 404]" doc:name="Create it">
+                            <http:request method="POST" config-ref="GitHub_API_Config" path="#['/repos/' ++ vars.repoOwner ++ '/' ++ vars.repoNameClean ++ '/git/refs']" doc:name="POST Create Branch">
+                                <http:body><![CDATA[#[%dw 2.0 output application/json --- {"ref":"refs/heads/" ++ p('feature.branch.name'),"sha":vars.baseSha}]]]></http:body>
+                                <http:headers><![CDATA[#[output application/java --- {"Accept":"application/vnd.github.v3+json","Content-Type":"application/json","User-Agent":"MuleSoft-MCP-SAP-Upgrade/1.0"}]]]></http:headers>
+                            </http:request>
+                            <logger level="INFO" message="#['[update-sap-connection] Feature branch created: ' ++ p('feature.branch.name')]" doc:name="Log: branch created"/>
+                        </when>
+                        <otherwise doc:name="Reuse existing">
+                            <logger level="INFO" message="#['[update-sap-connection] Feature branch exists: ' ++ p('feature.branch.name')]" doc:name="Log: branch exists"/>
+                        </otherwise>
+                    </choice>
+                    <http:request method="GET" config-ref="GitHub_API_Config" path="#['/repos/' ++ vars.repoOwner ++ '/' ++ vars.repoNameClean ++ '/git/refs/heads/' ++ p('feature.branch.name')]" doc:name="GET feature branch HEAD (pre-change)">
+                        <http:headers><![CDATA[#[output application/java --- {"Accept":"application/vnd.github.v3+json","User-Agent":"MuleSoft-MCP-SAP-Upgrade/1.0"}]]]></http:headers>
+                        <http:response-validator><http:success-status-code-validator values="200"/></http:response-validator>
+                    </http:request>
+                    <ee:transform doc:name="Store initialHeadSha">
+                        <ee:variables>
+                            <ee:set-variable variableName="initialHeadSha"><![CDATA[%dw 2.0 input payload application/json output application/java --- payload.object.sha as String default ""]]></ee:set-variable>
+                        </ee:variables>
+                    </ee:transform>
+                    <flow-ref name="update-sap-global-xml-subflow" doc:name="Upgrade SAP Config"/>
+                    <choice doc:name="SAP upgraded?">
+                        <when expression="#[!isEmpty(vars.sapUpgradedFiles default [])]" doc:name="Yes - bump pom">
+                            <flow-ref name="bump-pom-version-subflow" doc:name="Bump POM Version"/>
+                        </when>
+                        <otherwise doc:name="No changes - skip pom">
+                            <logger level="INFO" message="#['[update-sap-connection] No SAP changes - pom bump skipped.']" doc:name="Log: skip pom"/>
+                        </otherwise>
+                    </choice>
+                    <flow-ref name="create-single-commit-subflow" doc:name="Create Single Commit"/>
+                    <http:request method="POST" config-ref="GitHub_API_Config" path="#['/repos/' ++ vars.repoOwner ++ '/' ++ vars.repoNameClean ++ '/pulls']" doc:name="POST Create PR">
+                        <http:body><![CDATA[#[%dw 2.0 output application/json
+---
+{
+  "title": "feat: upgrade SAP connection to Message Server format",
+  "head":  p('feature.branch.name'),
+  "base":  "develop",
+  "body":  "## SAP Connection Upgrade\n\nUpgrades sap:simple-connection-provider-connection to Message Server format.\n\n### Placeholder Strategy\n- Single SAP connection: standard [zuul::sap.*] placeholders\n- Multiple SAP connections: indexed [zuul::sap1.*], [zuul::sap2.*] etc.\n\n## Version Bump\npom.xml: " ++ (vars.pomOldVersion default "N/A") ++ " to " ++ (vars.pomNewVersion default "N/A") ++ "\n\n*Generated by update-sap-connection-util MCP tool*"
+}]]]></http:body>
+                        <http:headers><![CDATA[#[output application/java --- {"Accept":"application/vnd.github.v3+json","Content-Type":"application/json","User-Agent":"MuleSoft-MCP-SAP-Upgrade/1.0"}]]]></http:headers>
+                        <http:response-validator><http:success-status-code-validator values="201,422"/></http:response-validator>
+                    </http:request>
+                    <ee:transform doc:name="Extract PR Details">
+                        <ee:message><ee:set-payload><![CDATA[%dw 2.0 input payload application/json output application/java --- payload]]></ee:set-payload></ee:message>
+                        <ee:variables>
+                            <ee:set-variable variableName="prCreated"><![CDATA[%dw 2.0 output application/java --- attributes.statusCode == 201]]></ee:set-variable>
+                            <ee:set-variable variableName="prNumber"><![CDATA[%dw 2.0 input payload application/json output application/java --- payload.number default 0]]></ee:set-variable>
+                            <ee:set-variable variableName="prUrl"><![CDATA[%dw 2.0 input payload application/json output application/java --- payload.html_url default ""]]></ee:set-variable>
+                        </ee:variables>
+                    </ee:transform>
+                    <choice doc:name="PR Created?">
+                        <when expression="#[vars.prCreated]" doc:name="Add reviewer">
+                            <http:request method="POST" config-ref="GitHub_API_Config" path="#['/repos/' ++ vars.repoOwner ++ '/' ++ vars.repoNameClean ++ '/pulls/' ++ (vars.prNumber as String default '0') ++ '/requested_reviewers']" doc:name="POST Add Reviewer">
+                                <http:body><![CDATA[#[%dw 2.0 output application/json --- {"reviewers":[vars.approverName]}]]]></http:body>
+                                <http:headers><![CDATA[#[output application/java --- {"Accept":"application/vnd.github.v3+json","Content-Type":"application/json","User-Agent":"MuleSoft-MCP-SAP-Upgrade/1.0"}]]]></http:headers>
+                                <http:response-validator><http:success-status-code-validator values="201,422"/></http:response-validator>
+                            </http:request>
+                            <logger level="INFO" message="#['[update-sap-connection] PR #' ++ (vars.prNumber as String) ++ ' created, reviewer: ' ++ vars.approverName]" doc:name="Log: PR + reviewer"/>
+                        </when>
+                        <otherwise doc:name="PR 422">
+                            <logger level="WARN" message="#['[update-sap-connection] PR creation returned 422.']" doc:name="Log: PR skipped"/>
+                        </otherwise>
+                    </choice>
+                    <ee:transform doc:name="Build Success Result">
+                        <ee:message>
+                            <ee:set-payload><![CDATA[%dw 2.0 output application/json
+---
+{
+  success: true,
+  message: "SAP connection configuration upgrade completed successfully.",
+  repository: {owner: vars.repoOwner, name: vars.repoNameClean, url: vars.repoHtmlUrl, defaultBranch: vars.defaultBranch},
+  featureBranch: {name: p('feature.branch.name'), baseSha: (vars.baseSha default '')},
+  sapConfigChanges: {
+    filesScanned: (vars.sapFilesScanned default 0),
+    filesUpgraded: sizeOf(vars.sapUpgradedFiles default []),
+    upgradedFiles: (vars.sapUpgradedFiles default []),
+    multipleConnectionsDetected: (vars.sapMultiConnFiles default []),
+    description: if (!isEmpty(vars.sapUpgradedFiles default []))
+      ("Upgraded " ++ (sizeOf(vars.sapUpgradedFiles default []) as String) ++ " file(s) to Message Server format. " ++
+       (if (!isEmpty(vars.sapMultiConnFiles default []))
+         ("Files with multiple SAP connections used indexed placeholders (zuul::sap1.*, zuul::sap2.*, ...): " ++ ((vars.sapMultiConnFiles default []) joinBy ", ") ++ ".")
+        else "All files had a single SAP connection - standard zuul::sap.* placeholders used."))
+    else "No SAP config found in src/main/mule/ - upgrade skipped."
+  },
+  versionBump: {
+    bumped: (vars.pomVersionBumped default false), oldVersion: (vars.pomOldVersion default ""), newVersion: (vars.pomNewVersion default ""),
+    message: if (vars.pomVersionBumped default false) ("pom.xml bumped: " ++ (vars.pomOldVersion default "") ++ " -> " ++ (vars.pomNewVersion default "")) else "pom.xml bump skipped."
+  },
+  pullRequest: {
+    created: (vars.prCreated default false), number: (vars.prNumber default 0), url: (vars.prUrl default ""),
+    head: p('feature.branch.name'), base: "develop", reviewer: (vars.approverName default ""),
+    message: if (vars.prCreated default false)
+      ("PR #" ++ ((vars.prNumber default 0) as String) ++ " created and " ++ (vars.approverName default "") ++ " added as reviewer.")
+    else "PR creation skipped - develop branch may not exist or PR already open."
+  }
+}]]></ee:set-payload>
+                        </ee:message>
+                    </ee:transform>
+                    <error-handler>
+                        <on-error-continue type="HTTP:NOT_FOUND" doc:name="Repo Not Found">
+                            <ee:transform doc:name="Err: Repo Not Found">
+                                <ee:message>
+                                    <ee:set-payload><![CDATA[%dw 2.0 output application/json
+---
+{success: false, error: "Repository Not Found", message: "Given repo not available, give the correct name.", searched: {user: p('github.username'), repository: (vars.repoName default "unknown")}}]]></ee:set-payload>
+                                </ee:message>
+                            </ee:transform>
+                        </on-error-continue>
+                        <on-error-continue type="ANY" doc:name="Unexpected Error">
+                            <logger level="ERROR" message="#['[update-sap-connection] ERROR: ' ++ (error.description default 'unknown')]" doc:name="Log Error"/>
+                            <ee:transform doc:name="Err: Unexpected">
+                                <ee:message>
+                                    <ee:set-payload><![CDATA[%dw 2.0 output application/json
+---
+{success: false, error: "Unexpected Error", errorType: (error.errorType.namespace default "UNKNOWN") ++ ":" ++ (error.errorType.identifier default "UNKNOWN"), message: (error.description default "An unexpected error occurred."), repository: (vars.repoName default "unknown")}]]></ee:set-payload>
+                                </ee:message>
+                            </ee:transform>
+                        </on-error-continue>
+                    </error-handler>
+                </try>
+            </otherwise>
+        </choice>
+    </flow>
+
+    <!-- SUB-FLOW: update-sap-global-xml-subflow
+         Scans all XML files in src/main/mule/ and upgrades sap:simple-connection-provider-connection.
+         Single connection  -> standard zuul::sap.* placeholders (backward compatible).
+         Multiple connections -> indexed zuul::sap1.*, zuul::sap2.* placeholders.
+         Sets: sapGxFound, sapUpgradedFiles, sapFilesScanned, sapMultiConnFiles -->
+    <sub-flow name="update-sap-global-xml-subflow" doc:name="Update SAP Config Sub-Flow">
+        <set-variable variableName="sapGxFound"        value="#[false]" doc:name="Init sapGxFound"/>
+        <set-variable variableName="sapUpgradedFiles"  value="#[[]]"    doc:name="Init sapUpgradedFiles"/>
+        <set-variable variableName="sapFilesScanned"   value="#[0]"     doc:name="Init sapFilesScanned"/>
+        <set-variable variableName="sapMultiConnFiles" value="#[[]]"    doc:name="Init sapMultiConnFiles"/>
+
+        <http:request method="GET" config-ref="GitHub_API_Config" path="#['/repos/' ++ vars.repoOwner ++ '/' ++ vars.repoNameClean ++ '/contents/src/main/mule']" doc:name="GET src/main/mule listing">
+            <http:headers><![CDATA[#[output application/java --- {"Accept":"application/vnd.github.v3+json","User-Agent":"MuleSoft-MCP-SAP-Upgrade/1.0"}]]]></http:headers>
+            <http:query-params><![CDATA[#[output application/java --- {"ref":p('feature.branch.name')}]]]></http:query-params>
+            <http:response-validator><http:success-status-code-validator values="200,404"/></http:response-validator>
+        </http:request>
+
+        <choice doc:name="Listing OK?">
+            <when expression="#[attributes.statusCode == 200]" doc:name="200 - got listing">
+                <ee:transform doc:name="Extract XML file list">
+                    <ee:message><ee:set-payload><![CDATA[%dw 2.0 input payload application/json output application/java --- payload]]></ee:set-payload></ee:message>
+                    <ee:variables>
+                        <ee:set-variable variableName="xmlFileList"><![CDATA[%dw 2.0 input payload application/json output application/java
+--- (payload filter ((i) -> (i.'type' as String default "") == "file" and ((i.name as String default "") endsWith ".xml"))) default []]]></ee:set-variable>
+                        <ee:set-variable variableName="sapFilesScanned"><![CDATA[%dw 2.0 input payload application/json output application/java
+--- sizeOf((payload filter ((i) -> (i.'type' as String default "") == "file" and ((i.name as String default "") endsWith ".xml"))) default [])]]></ee:set-variable>
+                    </ee:variables>
+                </ee:transform>
+                <logger level="INFO" message="#['[update-sap-connection] ' ++ (sizeOf(vars.xmlFileList default []) as String) ++ ' XML file(s) found.']" doc:name="Log: files found"/>
+
+                <foreach collection="#[vars.xmlFileList]" doc:name="For each XML file">
+                    <set-variable variableName="currentFilePath" value="#[payload.path as String default '']" doc:name="Store path"/>
+                    <set-variable variableName="currentFileName" value="#[payload.name as String default '']" doc:name="Store name"/>
+                    <logger level="INFO" message="#['[update-sap-connection] Checking: ' ++ vars.currentFilePath]" doc:name="Log: checking file"/>
+
+                    <http:request method="GET" config-ref="GitHub_API_Config" path="#['/repos/' ++ vars.repoOwner ++ '/' ++ vars.repoNameClean ++ '/contents/' ++ vars.currentFilePath]" doc:name="GET file content">
+                        <http:headers><![CDATA[#[output application/java --- {"Accept":"application/vnd.github.v3+json","User-Agent":"MuleSoft-MCP-SAP-Upgrade/1.0"}]]]></http:headers>
+                        <http:query-params><![CDATA[#[output application/java --- {"ref":p('feature.branch.name')}]]]></http:query-params>
+                        <http:response-validator><http:success-status-code-validator values="200,404"/></http:response-validator>
+                    </http:request>
+
+                    <choice doc:name="File 200?">
+                        <when expression="#[attributes.statusCode == 200]" doc:name="Got content">
+                            <ee:transform doc:name="Decode and upgrade (multi-conn aware)">
+                                <ee:message>
+                                    <ee:set-payload><![CDATA[%dw 2.0
+import fromBase64, toBase64 from dw::core::Binaries
+input payload application/json
+output application/java
+var raw  = (payload.content as String default "") replace "\n" with "" replace " " with ""
+var sha  = payload.sha as String default ""
+var xml  = if (sizeOf(raw) > 0) (fromBase64(raw) as String {encoding: "UTF-8"}) else ""
+var has  = xml contains "sap:simple-connection-provider-connection"
+var P    = "\u0024"
+var mlm  = if (has) (xml scan /<sap:simple-connection-provider-connection[\s\S]*?<\/sap:simple-connection-provider-connection>/) else []
+var scm  = if (has) (xml scan /<sap:simple-connection-provider-connection[^>]*\/>/) else []
+var all  = mlm ++ scm
+var n    = sizeOf(all)
+fun buildConn(pfx: String) =
+    "<sap:simple-connection-provider-connection\n" ++
+    "            username=\""     ++ P ++ "{" ++ pfx ++ "user}\"\n" ++
+    "            password=\""     ++ P ++ "{" ++ pfx ++ "password}\"\n" ++
+    "            client=\""       ++ P ++ "{" ++ pfx ++ "client}\"\n" ++
+    "            systemNumber=\"" ++ P ++ "{" ++ pfx ++ "sysno}\">\n" ++
+    "            <sap:extended-properties>\n" ++
+    "                <sap:extended-property key=\"jco.client.mshost\" value=\"" ++ P ++ "{" ++ pfx ++ "host}\"/>\n" ++
+    "                <sap:extended-property key=\"jco.client.msserv\" value=\"" ++ P ++ "{" ++ pfx ++ "port}\"/>\n" ++
+    "                <sap:extended-property key=\"jco.client.group\"  value=\"" ++ P ++ "{" ++ pfx ++ "logon.group}\"/>\n" ++
+    "            </sap:extended-properties>\n" ++
+    "            <sap:message-server\n" ++
+    "                host=\""     ++ P ++ "{" ++ pfx ++ "host}\"\n" ++
+    "                systemId=\"" ++ P ++ "{" ++ pfx ++ "r3Name}\"\n" ++
+    "                port=\""     ++ P ++ "{" ++ pfx ++ "port}\"\n" ++
+    "                group=\""    ++ P ++ "{" ++ pfx ++ "logon.group}\"/>\n" ++
+    "        </sap:simple-connection-provider-connection>"
+var upd =
+    if (!has) xml
+    else if (n <= 1) do {
+        var c = buildConn("zuul::sap.")
+        ---
+        xml
+            replace /<sap:simple-connection-provider-connection[\s\S]*?<\/sap:simple-connection-provider-connection>/ with (g) -> c
+            replace /<sap:simple-connection-provider-connection[^>]*\/>/ with (g) -> c
+    }
+    else (all reduce ((m, acc = {xml: xml, idx: 1}) ->
+        {xml: acc.xml replace m[0] with buildConn("zuul::sap" ++ (acc.idx as String) ++ "."), idx: acc.idx + 1}
+    )).xml
+var changed = has and (upd != xml)
+---
+{hasSapConfig: changed, isMultiConn: (n > 1), encoded: if (changed) toBase64(upd as Binary {encoding: "UTF-8"}) else "", sha: sha}]]></ee:set-payload>
+                                </ee:message>
+                            </ee:transform>
+
+                            <choice doc:name="Has SAP config?">
+                                <when expression="#[payload.hasSapConfig]" doc:name="Yes - commit">
+                                    <logger level="INFO" message="#['[update-sap-connection] SAP config found in ' ++ vars.currentFilePath ++ (if (payload.isMultiConn) ' (MULTIPLE connections - using indexed placeholders)' else ' (single connection)') ++ ' - upgrading...']" doc:name="Log: upgrading"/>
+                                    <http:request method="PUT" config-ref="GitHub_API_Config" path="#['/repos/' ++ vars.repoOwner ++ '/' ++ vars.repoNameClean ++ '/contents/' ++ vars.currentFilePath]" doc:name="PUT Commit upgraded file">
+                                        <http:body><![CDATA[#[%dw 2.0 output application/json --- {"message":"[intermediate] upgrade SAP config","content":payload.encoded,"sha":payload.sha,"branch":p('feature.branch.name')}]]]></http:body>
+                                        <http:headers><![CDATA[#[output application/java --- {"Accept":"application/vnd.github.v3+json","Content-Type":"application/json","User-Agent":"MuleSoft-MCP-SAP-Upgrade/1.0"}]]]></http:headers>
+                                    </http:request>
+                                    <set-variable variableName="sapUpgradedFiles" value="#[vars.sapUpgradedFiles + [vars.currentFilePath as String]]" doc:name="Track upgraded file"/>
+                                    <choice doc:name="Was multi-conn?">
+                                        <when expression="#[payload.isMultiConn]" doc:name="Yes - track it">
+                                            <set-variable variableName="sapMultiConnFiles" value="#[vars.sapMultiConnFiles + [vars.currentFilePath as String]]" doc:name="Track multi-conn file"/>
+                                        </when>
+                                        <otherwise doc:name="Single conn - no tracking needed">
+                                            <logger level="INFO" message="#['[update-sap-connection] ' ++ vars.currentFilePath ++ ' committed (single connection).']" doc:name="Log: single conn committed"/>
+                                        </otherwise>
+                                    </choice>
+                                    <logger level="INFO" message="#['[update-sap-connection] ' ++ vars.currentFilePath ++ ' committed.']" doc:name="Log: committed"/>
+                                </when>
+                                <otherwise doc:name="No SAP config">
+                                    <logger level="INFO" message="#['[update-sap-connection] No SAP config in ' ++ vars.currentFilePath ++ ' - skipping.']" doc:name="Log: skip"/>
+                                </otherwise>
+                            </choice>
+                        </when>
+                        <otherwise doc:name="404 - skip file">
+                            <logger level="WARN" message="#['[update-sap-connection] Could not retrieve ' ++ vars.currentFilePath]" doc:name="Log: file not accessible"/>
+                        </otherwise>
+                    </choice>
+                </foreach>
+
+                <set-variable variableName="sapGxFound" value="#[!isEmpty(vars.sapUpgradedFiles default [])]" doc:name="Set sapGxFound"/>
+                <logger level="INFO" message="#['[update-sap-connection] Upgraded ' ++ (sizeOf(vars.sapUpgradedFiles default []) as String) ++ '/' ++ (vars.sapFilesScanned as String default '0') ++ ' files. Multi-conn files: ' ++ (sizeOf(vars.sapMultiConnFiles default []) as String)]" doc:name="Log: summary"/>
+            </when>
+            <otherwise doc:name="404 - no src/main/mule">
+                <logger level="WARN" message="#['[update-sap-connection] src/main/mule/ not found in ' ++ vars.repoOwner ++ '/' ++ vars.repoNameClean]" doc:name="Log: dir not found"/>
+            </otherwise>
+        </choice>
+    </sub-flow>
+
+    <!-- SUB-FLOW: bump-pom-version-subflow
+         Fetches pom.xml from the feature branch, increments the patch segment of the
+         project version (e.g. 1.0.0 -> 1.0.1, 1.0.0-SNAPSHOT -> 1.0.1-SNAPSHOT),
+         and commits the updated pom.xml back to the feature branch.
+         Sets: pomVersionBumped, pomOldVersion, pomNewVersion -->
+    <sub-flow name="bump-pom-version-subflow" doc:name="Bump POM Patch Version Sub-Flow">
+        <set-variable variableName="pomVersionBumped" value="#[false]" doc:name="Init pomVersionBumped"/>
+        <set-variable variableName="pomOldVersion"    value="#['']"    doc:name="Init pomOldVersion"/>
+        <set-variable variableName="pomNewVersion"    value="#['']"    doc:name="Init pomNewVersion"/>
+
+        <http:request method="GET" config-ref="GitHub_API_Config" path="#['/repos/' ++ vars.repoOwner ++ '/' ++ vars.repoNameClean ++ '/contents/pom.xml']" doc:name="GET pom.xml">
+            <http:headers><![CDATA[#[output application/java --- {"Accept":"application/vnd.github.v3+json","User-Agent":"MuleSoft-MCP-SAP-Upgrade/1.0"}]]]></http:headers>
+            <http:query-params><![CDATA[#[output application/java --- {"ref":p('feature.branch.name')}]]]></http:query-params>
+            <http:response-validator><http:success-status-code-validator values="200,404"/></http:response-validator>
+        </http:request>
+
+        <choice doc:name="pom.xml found?">
+            <when expression="#[attributes.statusCode == 200]" doc:name="200 - pom found">
+                <ee:transform doc:name="Decode pom and bump version">
+                    <ee:message>
+                        <ee:set-payload><![CDATA[%dw 2.0
+import fromBase64, toBase64 from dw::core::Binaries
+input payload application/json
+output application/java
+var rawB64     = (payload.content as String default "") replace "\n" with "" replace " " with ""
+var pomSha     = payload.sha as String default ""
+var pomXml     = if (sizeOf(rawB64) > 0) (fromBase64(rawB64) as String {encoding: "UTF-8"}) else ""
+var parentEnd  = "</parent>"
+var pIdx       = pomXml indexOf parentEnd
+var searchFrom = if (pIdx != -1) (pIdx + sizeOf(parentEnd)) else 0
+var pomTail    = pomXml[searchFrom to (sizeOf(pomXml) - 1)]
+var scans      = pomTail scan /<version>(\d+)\.(\d+)\.(\d+)(-[A-Za-z0-9._-]+)?<\/version>/
+var old        = scans[0] default ["", "", "", "", ""]
+var oldFull    = old[0] default ""
+var maj        = old[1] default ""
+var min        = old[2] default ""
+var pat        = old[3] default ""
+var qual       = (old[4] default "") as String
+var oldVer     = maj ++ "." ++ min ++ "." ++ pat ++ qual
+var newPat     = if (!isEmpty(pat)) ((pat as Number) + 1) else -1
+var newVer     = if (newPat >= 0) (maj ++ "." ++ min ++ "." ++ (newPat as String) ++ qual) else oldVer
+var newFull    = "<version>" ++ newVer ++ "</version>"
+var wasUpdated = (!isEmpty(oldFull)) and (newVer != oldVer) and (newPat >= 0)
+var firstPos   = if (wasUpdated) (pomTail indexOf oldFull) else -1
+var before     = if (firstPos > 0) pomTail[0 to (firstPos - 1)] else ""
+var afterStart = firstPos + sizeOf(oldFull)
+var after      = if (wasUpdated and afterStart < sizeOf(pomTail)) pomTail[afterStart to (sizeOf(pomTail) - 1)] else ""
+var updTail    = if (firstPos != -1) (before ++ newFull ++ after) else pomTail
+var prefix     = if (searchFrom > 0) pomXml[0 to (searchFrom - 1)] else ""
+var updPom     = prefix ++ updTail
+---
+{encoded: if (wasUpdated) toBase64(updPom as Binary {encoding: "UTF-8"}) else "", sha: pomSha, oldVersion: oldVer, newVersion: newVer, wasUpdated: wasUpdated}]]></ee:set-payload>
+                    </ee:message>
+                </ee:transform>
+
+                <choice doc:name="Version bumped?">
+                    <when expression="#[payload.wasUpdated]" doc:name="Yes - commit pom">
+                        <logger level="INFO" message="#['[update-sap-connection] Bumping pom: ' ++ payload.oldVersion ++ ' -> ' ++ payload.newVersion]" doc:name="Log: version bump"/>
+                        <set-variable variableName="pomOldVersion" value="#[payload.oldVersion]" doc:name="Store pomOldVersion"/>
+                        <set-variable variableName="pomNewVersion" value="#[payload.newVersion]" doc:name="Store pomNewVersion"/>
+                        <http:request method="PUT" config-ref="GitHub_API_Config" path="#['/repos/' ++ vars.repoOwner ++ '/' ++ vars.repoNameClean ++ '/contents/pom.xml']" doc:name="PUT Commit pom.xml">
+                            <http:body><![CDATA[#[%dw 2.0 output application/json --- {"message":"[intermediate] bump pom.xml version","content":payload.encoded,"sha":payload.sha,"branch":p('feature.branch.name')}]]]></http:body>
+                            <http:headers><![CDATA[#[output application/java --- {"Accept":"application/vnd.github.v3+json","Content-Type":"application/json","User-Agent":"MuleSoft-MCP-SAP-Upgrade/1.0"}]]]></http:headers>
+                        </http:request>
+                        <set-variable variableName="pomVersionBumped" value="#[true]" doc:name="Set pomVersionBumped"/>
+                        <logger level="INFO" message="#['[update-sap-connection] pom.xml bumped to ' ++ vars.pomNewVersion]" doc:name="Log: pom committed"/>
+                    </when>
+                    <otherwise doc:name="No semver - skip">
+                        <logger level="WARN" message="#['[update-sap-connection] No semver version in pom.xml - skipping bump.']" doc:name="Log: no version"/>
+                    </otherwise>
+                </choice>
+            </when>
+            <otherwise doc:name="pom.xml not found">
+                <logger level="WARN" message="#['[update-sap-connection] pom.xml not found - skipping bump.']" doc:name="Log: no pom"/>
+            </otherwise>
+        </choice>
+    </sub-flow>
+
+    <!-- SUB-FLOW: create-single-commit-subflow
+         Squashes all intermediate commits (SAP upgrade + pom bump) into one clean commit
+         by: getting the final HEAD tree SHA, creating a new commit with parents=[initialHeadSha],
+         then force-updating the branch ref to this squash commit. -->
+    <sub-flow name="create-single-commit-subflow" doc:name="Create Single Git Commit (Squash) Sub-Flow">
+        <choice doc:name="Any changes to squash?">
+            <when expression="#[!isEmpty(vars.sapUpgradedFiles default []) or (vars.pomVersionBumped default false)]" doc:name="Yes - squash">
+                <logger level="INFO" message="#['[update-sap-connection] Squashing intermediate commits...']" doc:name="Log: squash start"/>
+
+                <http:request method="GET" config-ref="GitHub_API_Config" path="#['/repos/' ++ vars.repoOwner ++ '/' ++ vars.repoNameClean ++ '/git/refs/heads/' ++ p('feature.branch.name')]" doc:name="GET feature branch HEAD (post-change)">
+                    <http:headers><![CDATA[#[output application/java --- {"Accept":"application/vnd.github.v3+json","User-Agent":"MuleSoft-MCP-SAP-Upgrade/1.0"}]]]></http:headers>
+                    <http:response-validator><http:success-status-code-validator values="200"/></http:response-validator>
+                </http:request>
+                <ee:transform doc:name="Extract final commit SHA">
+                    <ee:variables>
+                        <ee:set-variable variableName="finalCommitSha"><![CDATA[%dw 2.0 input payload application/json output application/java --- payload.object.sha as String default ""]]></ee:set-variable>
+                    </ee:variables>
+                </ee:transform>
+
+                <http:request method="GET" config-ref="GitHub_API_Config" path="#['/repos/' ++ vars.repoOwner ++ '/' ++ vars.repoNameClean ++ '/git/commits/' ++ vars.finalCommitSha]" doc:name="GET final commit (tree SHA)">
+                    <http:headers><![CDATA[#[output application/java --- {"Accept":"application/vnd.github.v3+json","User-Agent":"MuleSoft-MCP-SAP-Upgrade/1.0"}]]]></http:headers>
+                    <http:response-validator><http:success-status-code-validator values="200"/></http:response-validator>
+                </http:request>
+                <ee:transform doc:name="Extract final tree SHA">
+                    <ee:variables>
+                        <ee:set-variable variableName="finalTreeSha"><![CDATA[%dw 2.0 input payload application/json output application/java --- payload.tree.sha as String default ""]]></ee:set-variable>
+                    </ee:variables>
+                </ee:transform>
+
+                <ee:transform doc:name="Build squash commit message">
+                    <ee:variables>
+                        <ee:set-variable variableName="commitMessage"><![CDATA[%dw 2.0
+output application/java
+var hasSap = !isEmpty(vars.sapUpgradedFiles default [])
+var hasPom = (vars.pomVersionBumped default false)
+---
+if (hasSap and hasPom)
+    "feat: upgrade SAP connection to Message Server format and bump pom.xml to " ++ (vars.pomNewVersion default "")
+else if (hasSap)
+    "feat: upgrade SAP connection to Message Server format with Extended Properties"
+else if (hasPom)
+    "chore: bump pom.xml patch version to " ++ (vars.pomNewVersion default "")
+else
+    "chore: apply update-sap-connection-util changes"]]></ee:set-variable>
+                    </ee:variables>
+                </ee:transform>
+
+                <http:request method="POST" config-ref="GitHub_API_Config" path="#['/repos/' ++ vars.repoOwner ++ '/' ++ vars.repoNameClean ++ '/git/commits']" doc:name="POST Squash Commit">
+                    <http:body><![CDATA[#[%dw 2.0 output application/json --- {"message": vars.commitMessage, "tree": vars.finalTreeSha, "parents": [vars.initialHeadSha]}]]]></http:body>
+                    <http:headers><![CDATA[#[output application/java --- {"Accept":"application/vnd.github.v3+json","Content-Type":"application/json","User-Agent":"MuleSoft-MCP-SAP-Upgrade/1.0"}]]]></http:headers>
+                    <http:response-validator><http:success-status-code-validator values="201"/></http:response-validator>
+                </http:request>
+                <ee:transform doc:name="Extract squash commit SHA">
+                    <ee:variables>
+                        <ee:set-variable variableName="squashCommitSha"><![CDATA[%dw 2.0 input payload application/json output application/java --- payload.sha as String default ""]]></ee:set-variable>
+                    </ee:variables>
+                </ee:transform>
+
+                <http:request method="PATCH" config-ref="GitHub_API_Config" path="#['/repos/' ++ vars.repoOwner ++ '/' ++ vars.repoNameClean ++ '/git/refs/heads/' ++ p('feature.branch.name')]" doc:name="PATCH Branch Ref (force squash)">
+                    <http:body><![CDATA[#[%dw 2.0 output application/json --- {"sha": vars.squashCommitSha, "force": true}]]]></http:body>
+                    <http:headers><![CDATA[#[output application/java --- {"Accept":"application/vnd.github.v3+json","Content-Type":"application/json","User-Agent":"MuleSoft-MCP-SAP-Upgrade/1.0"}]]]></http:headers>
+                    <http:response-validator><http:success-status-code-validator values="200"/></http:response-validator>
+                </http:request>
+                <logger level="INFO" message="#['[update-sap-connection] Squash commit pushed: ' ++ (vars.squashCommitSha default 'unknown')]" doc:name="Log: squash done"/>
+            </when>
+            <otherwise doc:name="No changes - skip squash">
+                <logger level="INFO" message="#['[update-sap-connection] No changes - squash skipped.']" doc:name="Log: no squash needed"/>
+            </otherwise>
+        </choice>
+    </sub-flow>
+
+</mule>
