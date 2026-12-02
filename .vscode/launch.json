@@ -10,6 +10,16 @@
         "${workspaceFolder:update-sap-connection-util}"
       ],
       "mule.runtime.args": "${config:mule.runtime.defaultArguments}"
+    },
+    {
+      "type": "mule-xml-debugger",
+      "request": "launch",
+      "name": "Run update-sap-connection-util (1)",
+      "noDebug": true,
+      "mule.projects": [
+        "${workspaceFolder:update-sap-connection-util}"
+      ],
+      "mule.runtime.args": "${config:mule.runtime.defaultArguments}"
     }
   ]
 }
